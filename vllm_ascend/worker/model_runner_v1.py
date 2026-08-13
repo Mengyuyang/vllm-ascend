@@ -336,6 +336,21 @@ class NPUModelRunner(GPUModelRunner):
 
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
         self.max_num_reqs = self.scheduler_config.max_num_seqs
+        # Dynamic speculative decoding produces one verification length per
+        # active request on the NPU. Keep a pinned host buffer so those lengths
+        # can share the existing asynchronous draft-token copy instead of
+        # synchronizing once per request in take_draft_token_ids(). The buffer
+        # is tiny and is allocated for every speculative runner so this path
+        # stays independent of the configured dynamic method.
+        self._dynamic_spec_num_verify_tokens_cpu: torch.Tensor | None = None
+        self._dynamic_spec_num_verify_tokens_copied_num_reqs = 0
+        if self.speculative_config is not None:
+            self._dynamic_spec_num_verify_tokens_cpu = torch.empty(
+                self.max_num_reqs,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=self.pin_memory,
+            )
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
 
@@ -1712,6 +1727,9 @@ class NPUModelRunner(GPUModelRunner):
     def _copy_draft_token_ids_to_cpu(
         self, scheduler_output: "SchedulerOutput", zeros_only: bool = False
     ) -> None:
+        # Do not consume verification lengths from an older proposal when this
+        # invocation exits before scheduling a host copy.
+        self._dynamic_spec_num_verify_tokens_copied_num_reqs = 0
         # Record the width of the drafts just produced so the next step unpacks
         # the previous-step draft tensor with the right stride. Under dynamic SD
         # this width can change step to step (mirrors vLLM's GPUModelRunner
@@ -1747,6 +1765,27 @@ class NPUModelRunner(GPUModelRunner):
                 self.draft_token_ids_cpu[:num_reqs, :num_spec_tokens].copy_(
                     draft_token_ids, non_blocking=True
                 )
+                dynamic_spec = getattr(self.drafter, "dynamic_spec", None)
+                per_req_k = (
+                    dynamic_spec.num_verify_tokens
+                    if dynamic_spec is not None
+                    else None
+                )
+                if per_req_k is not None:
+                    active_num_reqs = len(self._draft_token_req_ids)
+                    if per_req_k.ndim != 1 or per_req_k.shape[0] < active_num_reqs:
+                        raise RuntimeError(
+                            "Dynamic verification lengths do not cover all active "
+                            f"requests: shape={per_req_k.shape}, "
+                            f"active_requests={active_num_reqs}"
+                        )
+                    assert self._dynamic_spec_num_verify_tokens_cpu is not None
+                    self._dynamic_spec_num_verify_tokens_cpu[:active_num_reqs].copy_(
+                        per_req_k[:active_num_reqs], non_blocking=True
+                    )
+                    self._dynamic_spec_num_verify_tokens_copied_num_reqs = (
+                        active_num_reqs
+                    )
             else:
                 self.draft_token_ids_cpu[:num_reqs, :num_spec_tokens] = 0
             self.draft_token_ids_event.record()
@@ -1754,25 +1793,36 @@ class NPUModelRunner(GPUModelRunner):
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         out = super().take_draft_token_ids()
         if out is None:
+            self._dynamic_spec_num_verify_tokens_copied_num_reqs = 0
             return None
-        dynamic_spec = getattr(self.drafter, "dynamic_spec", None)
-        if dynamic_spec is None:
+
+        num_reqs = len(out.req_ids)
+        copied_num_reqs = self._dynamic_spec_num_verify_tokens_copied_num_reqs
+        if copied_num_reqs == 0:
             return out
-        per_req_k = dynamic_spec.num_verify_tokens
-        if per_req_k is None:
-            return out
+        if copied_num_reqs != num_reqs:
+            raise RuntimeError(
+                "Copied dynamic verification-length count does not match the "
+                f"draft output: {copied_num_reqs} != {num_reqs}"
+            )
+
+        # GPUModelRunner.take_draft_token_ids() synchronizes the shared copy
+        # event before returning. The host buffer is ready here, so converting
+        # the whole slice to a list performs no further NPU synchronization.
+        assert self._dynamic_spec_num_verify_tokens_cpu is not None
         per_req_k = [
             max(0, min(int(k), self.num_spec_tokens))
-            for k in per_req_k
+            for k in self._dynamic_spec_num_verify_tokens_cpu[:num_reqs].tolist()
         ]
-        cut_tokens = DraftTokenIds(
+        self._dynamic_spec_num_verify_tokens_copied_num_reqs = 0
+
+        return DraftTokenIds(
             req_ids=out.req_ids,
             draft_token_ids=[
                 tokens[:k]
                 for tokens, k in zip(out.draft_token_ids, per_req_k)
             ],
         )
-        return cut_tokens
 
     @torch.inference_mode()
     def execute_model(

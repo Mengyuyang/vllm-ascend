@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -13,11 +14,143 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import AscendDeviceType
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
+
+
+class TestNPUModelRunnerDynamicVerifyLengths(unittest.TestCase):
+    def _build_runner(self):
+        runner = NPUModelRunner.__new__(NPUModelRunner)
+        runner.num_spec_tokens = 7
+        runner.use_async_scheduling = False
+        runner.input_batch = SimpleNamespace(
+            req_ids=["req0", "req1", "req2"],
+            sampling_metadata=SimpleNamespace(output_token_ids=[]),
+        )
+        runner._draft_token_ids = torch.tensor(
+            [
+                [10, 11, 12, 13, 14, 15, 16],
+                [20, 21, 22, 23, 24, 25, 26],
+                [30, 31, 32, 33, 34, 35, 36],
+            ],
+            dtype=torch.int64,
+        )
+        runner.prev_num_spec_tokens = 0
+        runner.draft_token_ids_cpu = torch.empty((3, 7), dtype=torch.int64)
+        runner.draft_token_ids_event = MagicMock()
+        runner.draft_token_ids_copy_stream = MagicMock()
+        runner._dynamic_spec_num_verify_tokens_cpu = torch.empty(3, dtype=torch.int32)
+        runner._dynamic_spec_num_verify_tokens_copied_num_reqs = 0
+        runner.drafter = SimpleNamespace(
+            dynamic_spec=SimpleNamespace(
+                # Dynamic graph execution may include padded rows after the
+                # active requests. Only the active prefix is copied.
+                num_verify_tokens=torch.tensor([0, 3, 9, 1], dtype=torch.int32)
+            )
+        )
+        return runner
+
+    def test_dynamic_lengths_share_draft_token_async_copy(self):
+        runner = self._build_runner()
+        default_stream = MagicMock()
+        scheduler_output = SimpleNamespace(
+            has_structured_output_requests=False,
+        )
+
+        with (
+            patch(
+                "vllm_ascend.worker.model_runner_v1.torch.npu.current_stream",
+                return_value=default_stream,
+            ),
+            patch(
+                "vllm_ascend.worker.model_runner_v1.torch.npu.stream",
+                return_value=nullcontext(),
+            ),
+        ):
+            runner._copy_draft_token_ids_to_cpu(scheduler_output)
+
+        runner.draft_token_ids_copy_stream.wait_stream.assert_called_once_with(default_stream)
+        runner.draft_token_ids_event.record.assert_called_once_with()
+        self.assertEqual(runner._dynamic_spec_num_verify_tokens_copied_num_reqs, 3)
+        self.assertEqual(runner._dynamic_spec_num_verify_tokens_cpu.tolist(), [0, 3, 9])
+
+    @patch.object(GPUModelRunner, "take_draft_token_ids")
+    def test_take_uses_batched_host_lengths(self, mock_take_draft_token_ids):
+        runner = self._build_runner()
+        runner._dynamic_spec_num_verify_tokens_cpu.copy_(torch.tensor([0, 3, 9], dtype=torch.int32))
+        runner._dynamic_spec_num_verify_tokens_copied_num_reqs = 3
+        # The consumer must not touch the device-side tensor after the copy.
+        runner.drafter.dynamic_spec.num_verify_tokens = MagicMock(
+            side_effect=AssertionError("unexpected device access")
+        )
+        mock_take_draft_token_ids.return_value = DraftTokenIds(
+            req_ids=runner.input_batch.req_ids,
+            draft_token_ids=runner._draft_token_ids.tolist(),
+        )
+
+        output = runner.take_draft_token_ids()
+
+        self.assertIsNotNone(output)
+        self.assertEqual(
+            output.draft_token_ids,
+            [
+                [],
+                [20, 21, 22],
+                [30, 31, 32, 33, 34, 35, 36],
+            ],
+        )
+        self.assertEqual(runner._dynamic_spec_num_verify_tokens_copied_num_reqs, 0)
+
+    @patch.object(GPUModelRunner, "take_draft_token_ids")
+    def test_take_rejects_mismatched_copy(self, mock_take_draft_token_ids):
+        runner = self._build_runner()
+        runner._dynamic_spec_num_verify_tokens_copied_num_reqs = 2
+        mock_take_draft_token_ids.return_value = DraftTokenIds(
+            req_ids=runner.input_batch.req_ids,
+            draft_token_ids=runner._draft_token_ids.tolist(),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            runner.take_draft_token_ids()
+
+    @patch.object(GPUModelRunner, "take_draft_token_ids", return_value=None)
+    def test_take_discards_lengths_when_parent_has_no_output(self, _mock_take_draft_token_ids):
+        runner = self._build_runner()
+        runner._dynamic_spec_num_verify_tokens_copied_num_reqs = 3
+
+        self.assertIsNone(runner.take_draft_token_ids())
+        self.assertEqual(runner._dynamic_spec_num_verify_tokens_copied_num_reqs, 0)
+
+    def test_early_return_discards_stale_lengths(self):
+        runner = self._build_runner()
+        runner.num_spec_tokens = 0
+        runner._dynamic_spec_num_verify_tokens_copied_num_reqs = 3
+
+        runner._copy_draft_token_ids_to_cpu(MagicMock())
+
+        self.assertEqual(runner._dynamic_spec_num_verify_tokens_copied_num_reqs, 0)
+
+    def test_copy_rejects_missing_active_request_lengths(self):
+        runner = self._build_runner()
+        runner.drafter.dynamic_spec.num_verify_tokens = torch.tensor([1, 2], dtype=torch.int32)
+        scheduler_output = SimpleNamespace(
+            has_structured_output_requests=False,
+        )
+
+        with (
+            patch("vllm_ascend.worker.model_runner_v1.torch.npu.current_stream"),
+            patch(
+                "vllm_ascend.worker.model_runner_v1.torch.npu.stream",
+                return_value=nullcontext(),
+            ),
+            self.assertRaisesRegex(RuntimeError, "do not cover"),
+        ):
+            runner._copy_draft_token_ids_to_cpu(scheduler_output)
 
 
 class TestNPUModelRunnerKVCache(unittest.TestCase):
