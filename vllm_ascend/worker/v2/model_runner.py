@@ -62,6 +62,7 @@ from vllm_ascend.worker.v2.sp_utils import (
     _flashcomm_enabled,
 )
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.dynamic import DynamicDraftTokensHandler
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import torch_cuda_wrapper
@@ -163,6 +164,15 @@ class NPUModelRunner(GPUModelRunner):
             # Shared update_stream: main model (ModelAclGraphManager) and draft
             # (Eagle/DFlash/DSpark AclGraphManager) all use this same stream.
             self.speculator.update_stream = self.update_stream
+            dynamic_spec = getattr(self.speculator, "dynamic_spec", None)
+            if dynamic_spec is not None:
+                # Per-request draft lengths are consumed only by the
+                # synchronous EngineCore path; the speculator rejects async
+                # scheduling before this transport can be installed.
+                self.draft_tokens_handler = DynamicDraftTokensHandler(
+                    self.draft_tokens_handler,
+                    lambda: dynamic_spec.num_verify_tokens,
+                )
 
         # AscendRequestState has extra `num_computed_tokens_cpu` attribute.
         # so reinitialize req_states here.

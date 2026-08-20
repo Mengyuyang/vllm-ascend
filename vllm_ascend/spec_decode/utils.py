@@ -10,6 +10,7 @@ import torch
 import vllm.distributed.parallel_state as _ps  # type: ignore[import-not-found]
 from vllm.config import CompilationMode
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 
 
 def update_num_computed_tokens_for_batch_change(
@@ -267,7 +268,7 @@ class DynamicSpecScheduler:
         self.initial_verify_budget_per_req = int(
             method_params.get(
                 "initial_verify_budget_per_req",
-                5,
+                min(5, self.num_speculative_tokens),
             )
         )
 
@@ -291,6 +292,27 @@ class DynamicSpecScheduler:
                 1,
             )
         )
+
+        if self.max_batch_size <= 0:
+            raise ValueError("max_batch_size must be positive.")
+        if self.num_speculative_tokens <= 0:
+            raise ValueError("num_speculative_tokens must be positive.")
+        if self.budget_update_interval <= 0:
+            raise ValueError("budget_update_interval must be positive.")
+        if not math.isfinite(self.budget_threshold) or not (
+            0.0 <= self.budget_threshold <= 1.0
+        ):
+            raise ValueError("budget_threshold must be finite and in [0, 1].")
+        if not (
+            1
+            <= self.min_k
+            <= self.initial_verify_budget_per_req
+            <= self.num_speculative_tokens
+        ):
+            raise ValueError(
+                "Verification budgets must satisfy 1 <= min_verify_tokens <= "
+                "initial_verify_budget_per_req <= num_speculative_tokens."
+            )
 
         self.budget_k = max(
             self.min_k,
@@ -345,6 +367,10 @@ class DynamicSpecScheduler:
 
         # Latest result consumed by the model runner.
         self.num_verify_tokens: torch.Tensor | None = None
+        # A device scalar set only by the DSpark confidence path. Keep this on
+        # device so a bad logit can conservatively select fixed max-K without
+        # introducing another host synchronization in the decode loop.
+        self._dspark_nonfinite_confidence: torch.Tensor | None = None
 
     def update(
         self,
@@ -376,6 +402,61 @@ class DynamicSpecScheduler:
             raise RuntimeError(f"Unsupported dynamic speculative method: {self.method}")
 
         return self._update_from_token_probs(token_probs)
+
+    def update_from_confidence_logits(
+        self,
+        confidence_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """Schedule DSpark verification from graph-produced logits.
+
+        MRV2 computes the confidence head alongside the sequential Markov
+        proposal so both consumers reuse the same predecessor embedding.  The
+        scheduling policy intentionally stays outside the captured draft graph:
+        its global top-k budget is data dependent, whereas ``confidence_logits``
+        has the fixed ``[batch, num_speculative_tokens]`` graph shape.
+        """
+        if self.method != "dspark":
+            raise ValueError(
+                "Precomputed confidence logits are only supported for DSpark."
+            )
+        if confidence_logits.ndim != 2:
+            raise ValueError(
+                "DSpark confidence logits must have shape "
+                "[num_reqs, num_speculative_tokens]."
+            )
+
+        num_reqs, num_draft_tokens = confidence_logits.shape
+        if num_reqs > self.max_batch_size:
+            raise ValueError(
+                f"DSpark confidence batch size {num_reqs} exceeds the configured "
+                f"maximum {self.max_batch_size}."
+            )
+        if num_draft_tokens != self.num_speculative_tokens:
+            raise ValueError(
+                f"DSpark confidence width {num_draft_tokens} does not match "
+                f"num_speculative_tokens={self.num_speculative_tokens}."
+            )
+
+        token_probs = self._dspark_confidence_logits_to_probs(confidence_logits)
+        return self._update_from_token_probs(token_probs)
+
+    def _dspark_confidence_logits_to_probs(
+        self,
+        confidence_logits: torch.Tensor,
+    ) -> torch.Tensor:
+        token_probs = self._token_probs_buffer[: confidence_logits.shape[0]]
+        token_probs.copy_(confidence_logits)
+        nonfinite = ~torch.isfinite(token_probs)
+        self._dspark_nonfinite_confidence = nonfinite.any()
+        # Make the normal scheduling arithmetic well-defined. The final K is
+        # overwritten with max-K below whenever this mask is non-empty.
+        token_probs.masked_fill_(nonfinite, torch.finfo(token_probs.dtype).max)
+        token_probs.sigmoid_()
+        token_probs.clamp_(
+            min=1e-6,
+            max=1.0,
+        )
+        return token_probs
 
     def _compute_dflash_token_probs(
         self,
@@ -451,19 +532,11 @@ class DynamicSpecScheduler:
             flat_markov,
         )
 
-        token_probs = self._token_probs_buffer[:num_reqs]
-
-        token_probs.copy_(
+        token_probs = self._dspark_confidence_logits_to_probs(
             confidence_logits.reshape(
                 num_reqs,
                 num_draft_tokens,
             )
-        )
-
-        token_probs.sigmoid_()
-        token_probs.clamp_(
-            min=1e-6,
-            max=1.0,
         )
 
         return token_probs
@@ -488,6 +561,14 @@ class DynamicSpecScheduler:
         self.compute_verify_budget(survival)
 
         self.num_verify_tokens = self.allocate_verify_budget(survival)
+        if (
+            self.method == "dspark"
+            and self._dspark_nonfinite_confidence is not None
+        ):
+            self.num_verify_tokens.masked_fill_(
+                self._dspark_nonfinite_confidence,
+                self.num_speculative_tokens,
+            )
 
         return self.num_verify_tokens
 
@@ -527,6 +608,7 @@ class DynamicSpecScheduler:
         if new_budget_k % 2 == 0 and new_budget_k < self.num_speculative_tokens:
             new_budget_k += 1
 
+        previous_budget_k = self.budget_k
         self.budget_k = max(
             self.min_k,
             min(
@@ -534,6 +616,16 @@ class DynamicSpecScheduler:
                 self.num_speculative_tokens,
             ),
         )
+        if self.budget_k != previous_budget_k:
+            logger.info(
+                "Dynamic %s verification budget changed from K=%d to K=%d "
+                "(mean threshold count=%.3f, threshold=%.4f)",
+                self.method,
+                previous_budget_k,
+                self.budget_k,
+                mean_k,
+                self.budget_threshold,
+            )
 
     def allocate_verify_budget(
         self,

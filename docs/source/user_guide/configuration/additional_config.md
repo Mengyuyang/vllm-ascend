@@ -205,7 +205,15 @@ settings; enabling both selects the combined DyntraLB recompute scheduler.
 
 **dynamic_spec_config**
 
-> **Note**: This is an exploratory feature for model runner v1. Supported methods are `"dspark"` (DSpark confidence head) and `"dflash"` (head-free; uses max-softmax over draft logits as a confidence proxy). You still need a matching `speculative_config` (`method: "dspark"` or `"dflash"`); `dynamic_spec_config` only controls how many drafted tokens are verified per request. See [Dynamic Speculative Decoding](../feature_guide/speculative_decoding.md#dynamic-speculative-decoding) for usage and limitations.
+> **Note**: This is an exploratory feature. Model runner v1 supports `"dspark"`
+> (DSpark confidence head) and `"dflash"` (head-free max-softmax proxy). Model
+> runner v2 currently supports only native Qwen DSpark and requires synchronous
+> scheduling, dense greedy proposals, and a checkpoint declaring
+> `confidence_target_mode="greedy_proposal_probability"`. The dynamic config
+> controls only the target-verifier prefix; MRV2 still drafts the configured
+> maximum K in its fixed-shape FULL graph. See
+> [Dynamic Speculative Decoding](../feature_guide/speculative_decoding.md#dynamic-speculative-decoding)
+> for usage and limitations.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
@@ -220,7 +228,7 @@ settings; enabling both selects the combined DyntraLB recompute scheduler.
 | ---- | ---- | ------- | ----------- |
 | `initial_verify_budget_per_req` | int | `5` | Initial per-request verify budget before the first recompute. |
 | `budget_update_interval` | int | `16` | Recompute the shared verify budget every N decode steps. |
-| `budget_threshold` | float | `0.3` | Cumulative survival-probability threshold used when estimating the mean verify budget. |
+| `budget_threshold` | float | `0.3` | Cumulative survival-probability threshold used when estimating the mean verify budget. A higher threshold selects fewer positions and tends to reduce K; a lower threshold tends to increase K. |
 | `min_verify_tokens` | int | `1` | Minimum number of draft tokens verified per request. |
 
 **scheduler_config.short_request_first_config**

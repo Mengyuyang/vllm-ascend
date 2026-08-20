@@ -191,6 +191,30 @@ class ModelWithContext(nn.Module):
     def markov_bias(self, markov_embed: torch.Tensor):
         return self.original_model.markov_bias(markov_embed)
 
+    def apply_markov_bias_gathered(
+        self,
+        markov_embed: torch.Tensor,
+        logits: torch.Tensor,
+        base_values: torch.Tensor,
+        draft_indices: torch.Tensor,
+    ):
+        return self.original_model.apply_markov_bias_gathered(
+            markov_embed,
+            logits,
+            base_values,
+            draft_indices,
+        )
+
+    def confidence_logits(
+        self,
+        hidden_states: torch.Tensor,
+        markov_embeds: torch.Tensor,
+    ):
+        return self.original_model.confidence_logits(
+            hidden_states,
+            markov_embeds,
+        )
+
     def map_draft_to_target(self, draft_ids: torch.Tensor):
         return self.original_model.map_draft_to_target(draft_ids)
 

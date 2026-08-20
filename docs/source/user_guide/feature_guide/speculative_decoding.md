@@ -465,7 +465,11 @@ Dynamic Speculative Decoding adapts the number of draft tokens (K) at runtime, i
 This approach adapts how many drafted tokens are verified per request. It can reduce verify cost when the drafter is less confident about later tokens, while still allowing longer speculation when confidence is high.
 
 > [!NOTE]
-> This is an **exploratory** feature and currently targets **model runner v1** only. Supported dynamic methods are `"dspark"` (confidence head) and `"dflash"` (head-free). Among DSpark draft models, only the **Qwen** series is supported today; support for models such as GLM and DeepSeek is being added incrementally.
+> This is an **exploratory** feature. Model runner v1 supports `"dspark"`
+> (confidence head) and `"dflash"` (head-free). Model runner v2 currently
+> supports only native Qwen DSpark with a greedy-aligned confidence checkpoint.
+> MRV2 requires synchronous scheduling, `draft_sample_method="greedy"`, and a
+> dense draft vocabulary (`dspark_draft_topk` must be unset).
 
 #### How it works
 
@@ -480,22 +484,40 @@ When `dynamic_spec_config.method` is set to `"dspark"` or `"dflash"`, the corres
 
 The resulting per-request verify lengths are consumed by the model runner when collecting draft tokens for the target-model verify step.
 
+On MRV2, the native FULL draft graph always produces the configured maximum K.
+The confidence projection is captured with that fixed shape; the scheduler runs
+outside the graph and trims only the prefix sent to the target verifier. This
+preserves graph reuse, but it does not reduce drafter compute. Non-finite
+confidence logits conservatively fall back to the configured maximum K.
+
 #### Configuration
 
 Enable this approach through `additional_config.dynamic_spec_config`. See [Additional Configuration](../configuration/additional_config.md) for the full parameter reference.
 
 You still need a matching `speculative_config` (`method: "dspark"` or `"dflash"`, draft model path, and `num_speculative_tokens`). Dynamic decoding only decides how many of those drafted tokens are verified per request. Set `dynamic_spec_config.method` to the same method name as in `speculative_config`.
 
+MRV2 DSpark checkpoints must declare
+`confidence_target_mode="greedy_proposal_probability"`. This target is the
+target-model probability of the token selected by the dense greedy DSpark
+proposal. A legacy `rejection_sampling_overlap` head cannot be converted by
+editing `config.json`; retrain and save it under fixed-K serving before enabling
+dynamic scheduling. The current target contract also assumes temperature 1,
+no top-k/top-p truncation, and no repetition penalty.
+
 #### Offline inference example
 
 ```python
+import os
+
+os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+
 from vllm import LLM, SamplingParams
 from vllm.config import CompilationConfig
 
 prompts = [
     "The future of AI is",
 ]
-sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
+sampling_params = SamplingParams(temperature=1.0, top_k=-1, top_p=1.0)
 
 llm = LLM(
     model="Qwen/Qwen3-8B",
@@ -520,7 +542,7 @@ llm = LLM(
             },
         },
     },
-    compilation_config=CompilationConfig(cudagraph_mode="FULL"),
+    compilation_config=CompilationConfig(cudagraph_mode="FULL_DECODE_ONLY"),
 )
 outputs = llm.generate(prompts, sampling_params)
 
@@ -529,6 +551,10 @@ for output in outputs:
     generated_text = output.outputs[0].text
     print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
 ```
+
+The example uses the synchronous scheduler (the default). Do not enable
+`async_scheduling` for MRV2 learned-confidence DSpark: the asynchronous path
+does not yet consume per-request draft lengths.
 
 ### Batch-size based (Autoregressive)
 
