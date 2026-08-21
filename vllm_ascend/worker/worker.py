@@ -251,7 +251,9 @@ class NPUWorker(WorkerBase):
                 "in the RL scenarios. Please set weight_nz_mode=0 via --additional-config."
             )
         allocator = CaMemAllocator.get_instance()
+        allocator._log_memory_snapshot(f"worker wake_up entry tags={tags or 'all'}")
         allocator.wake_up(tags=tags)
+        allocator._log_memory_snapshot(f"worker wake_up allocator complete tags={tags or 'all'}")
 
         # Restore the buffers after level 2 sleep
         if len(self._sleep_saved_buffers):
@@ -267,6 +269,7 @@ class NPUWorker(WorkerBase):
         cleanup_enabled = getattr(get_ascend_config(), "enable_sleep_mode_extra_cleanup", False)
         if cleanup_enabled:
             self.sleep_wakeup_manager.wakeup(tags)
+        allocator._log_memory_snapshot(f"worker wake_up complete tags={tags or 'all'}")
 
     def _check_weight_transfer_engine(self) -> None:
         if self.weight_transfer_engine is None:

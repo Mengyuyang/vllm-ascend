@@ -19,6 +19,7 @@
 import dataclasses
 import gc
 import os
+from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
@@ -177,6 +178,57 @@ class CaMemAllocator:
             data.cpu_backup_tensor = None
         return data.handle
 
+    @staticmethod
+    def _format_gib(size_in_bytes: int) -> str:
+        return f"{size_in_bytes / (1 << 30):.3f}"
+
+    @staticmethod
+    def _npu_memory_snapshot() -> tuple[int, int, int, int] | None:
+        """Return allocator and device-wide memory counters for diagnostics."""
+        try:
+            free_bytes, total_bytes = torch.npu.mem_get_info()
+            allocated_bytes = torch.npu.memory_allocated()
+            reserved_bytes = torch.npu.memory_reserved()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[camem-diagnostics] failed to query NPU memory: %s", exc)
+            return None
+        return int(free_bytes), int(total_bytes), int(allocated_bytes), int(reserved_bytes)
+
+    def _allocation_summary(self) -> str:
+        """Summarize all CaMem handles by allocation tag."""
+        summaries: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+        for data in self.pointer_to_data.values():
+            size_in_bytes = int(data.handle[1])
+            summary = summaries[data.tag]
+            summary[0] += 1
+            summary[1] += size_in_bytes
+            summary[2] = max(summary[2], size_in_bytes)
+        if not summaries:
+            return "none"
+        return "; ".join(
+            f"tag={tag} count={count} total_gib={self._format_gib(total)} max_gib={self._format_gib(maximum)}"
+            for tag, (count, total, maximum) in sorted(summaries.items())
+        )
+
+    def _log_memory_snapshot(self, phase: str) -> None:
+        snapshot = self._npu_memory_snapshot()
+        if snapshot is None:
+            return
+        free_bytes, total_bytes, allocated_bytes, reserved_bytes = snapshot
+        logger.warning(
+            "[camem-diagnostics] %s pid=%s local_rank=%s free_gib=%s used_gib=%s total_gib=%s "
+            "torch_allocated_gib=%s torch_reserved_gib=%s allocations={%s}",
+            phase,
+            os.getpid(),
+            os.environ.get("LOCAL_RANK", "unknown"),
+            self._format_gib(free_bytes),
+            self._format_gib(total_bytes - free_bytes),
+            self._format_gib(total_bytes),
+            self._format_gib(allocated_bytes),
+            self._format_gib(reserved_bytes),
+            self._allocation_summary(),
+        )
+
     def sleep(self, offload_tags: tuple[str, ...] | str | None = None) -> None:
         """
         Put the allocator in sleep mode.
@@ -193,6 +245,8 @@ class CaMemAllocator:
             offload_tags = (offload_tags,)
 
         assert isinstance(offload_tags, tuple)
+
+        self._log_memory_snapshot(f"sleep begin offload_tags={offload_tags}")
 
         offload_count = sum(1 for data in self.pointer_to_data.values() if data.tag in offload_tags)
         logger.info(
@@ -218,35 +272,80 @@ class CaMemAllocator:
 
         gc.collect()
         torch.npu.empty_cache()
+        self._log_memory_snapshot(f"sleep complete offload_tags={offload_tags}")
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         """
         Wake up the allocator from sleep mode.
         All data that is previously offloaded will be loaded back to GPU
         memory, and the rest of the data will have empty memory."""
-        restore_count = sum(1 for data in self.pointer_to_data.values() if tags is None or data.tag in tags)
-        logger.info(
-            "CaMem wake_up: restoring %s/%s allocations (tags=%s)",
-            restore_count,
+        restore_items = [
+            (ptr, data)
+            for ptr, data in self.pointer_to_data.items()
+            if data.tag != CaMemAllocator.sleep_persistent_tag and (tags is None or data.tag in tags)
+        ]
+        restore_bytes = sum(int(data.handle[1]) for _, data in restore_items)
+        max_restore_bytes = max((int(data.handle[1]) for _, data in restore_items), default=0)
+        logger.warning(
+            "[camem-diagnostics] wake_up plan pid=%s local_rank=%s restoring=%s/%s tags=%s "
+            "restore_total_gib=%s restore_max_gib=%s allocations={%s}",
+            os.getpid(),
+            os.environ.get("LOCAL_RANK", "unknown"),
+            len(restore_items),
             len(self.pointer_to_data),
             tags or "all",
+            self._format_gib(restore_bytes),
+            self._format_gib(max_restore_bytes),
+            self._allocation_summary(),
         )
-        for ptr, data in self.pointer_to_data.items():
-            if data.tag == CaMemAllocator.sleep_persistent_tag:
-                # It was never released in sleep(), so there is nothing to remap.
-                continue
-            if tags is None or data.tag in tags:
-                handle = data.handle
-                create_and_map(handle)
-                if data.cpu_backup_tensor is not None:
-                    cpu_backup_tensor = data.cpu_backup_tensor
-                    if cpu_backup_tensor is not None:
-                        size_in_bytes = cpu_backup_tensor.numel() * cpu_backup_tensor.element_size()
-                        cpu_ptr = cpu_backup_tensor.data_ptr()
-                        ACL_MEMCPY_HOST_TO_DEVICE = 1
-                        dest_max = ptr + size_in_bytes * 2
-                        memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
-                        data.cpu_backup_tensor = None
+        self._log_memory_snapshot(f"wake_up begin tags={tags or 'all'}")
+        for index, (ptr, data) in enumerate(restore_items, start=1):
+            handle = data.handle
+            size_in_bytes = int(handle[1])
+            snapshot = self._npu_memory_snapshot()
+            free_before = snapshot[0] if snapshot is not None else -1
+            logger.warning(
+                "[camem-diagnostics] map begin pid=%s local_rank=%s device=%s index=%s/%s "
+                "tag=%s size_bytes=%s "
+                "size_gib=%s free_before_gib=%s ptr=0x%x",
+                os.getpid(),
+                os.environ.get("LOCAL_RANK", "unknown"),
+                handle[0],
+                index,
+                len(restore_items),
+                data.tag,
+                size_in_bytes,
+                self._format_gib(size_in_bytes),
+                self._format_gib(free_before) if free_before >= 0 else "unknown",
+                ptr,
+            )
+            create_and_map(handle)
+            snapshot = self._npu_memory_snapshot()
+            free_after = snapshot[0] if snapshot is not None else -1
+            logger.warning(
+                "[camem-diagnostics] map complete pid=%s local_rank=%s device=%s index=%s/%s "
+                "tag=%s size_gib=%s "
+                "free_after_gib=%s ptr=0x%x",
+                os.getpid(),
+                os.environ.get("LOCAL_RANK", "unknown"),
+                handle[0],
+                index,
+                len(restore_items),
+                data.tag,
+                self._format_gib(size_in_bytes),
+                self._format_gib(free_after) if free_after >= 0 else "unknown",
+                ptr,
+            )
+            if data.cpu_backup_tensor is not None:
+                cpu_backup_tensor = data.cpu_backup_tensor
+                if cpu_backup_tensor is not None:
+                    size_in_bytes = cpu_backup_tensor.numel() * cpu_backup_tensor.element_size()
+                    cpu_ptr = cpu_backup_tensor.data_ptr()
+                    ACL_MEMCPY_HOST_TO_DEVICE = 1
+                    dest_max = ptr + size_in_bytes * 2
+                    memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
+                    data.cpu_backup_tensor = None
+        self._log_memory_snapshot(f"wake_up complete tags={tags or 'all'}")
 
     @contextmanager
     def use_allocation_tag(self, tag: str):

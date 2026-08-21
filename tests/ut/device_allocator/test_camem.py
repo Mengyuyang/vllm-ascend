@@ -156,6 +156,41 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is None
         assert mock_memcpy.called
 
+    @patch("vllm_ascend.device_allocator.camem.create_and_map")
+    def test_wake_up_diagnostics_report_selected_handles(self, mock_create_and_map):
+        allocator = CaMemAllocator.get_instance()
+        selected = AllocationData((0, 1 << 30, 1000, 0), "kv_cache")
+        skipped = AllocationData((0, 2 << 30, 2000, 0), "weights")
+        persistent = AllocationData(
+            (0, 3 << 30, 3000, 0),
+            CaMemAllocator.sleep_persistent_tag,
+        )
+        allocator.pointer_to_data = {
+            1000: selected,
+            2000: skipped,
+            3000: persistent,
+        }
+
+        with (
+            patch.object(
+                allocator,
+                "_npu_memory_snapshot",
+                return_value=(8 << 30, 64 << 30, 1 << 30, 2 << 30),
+            ),
+            patch("vllm_ascend.device_allocator.camem.logger.warning") as mock_warning,
+        ):
+            allocator.wake_up(tags=["kv_cache"])
+
+        mock_create_and_map.assert_called_once_with(selected.handle)
+        messages = [call.args[0] for call in mock_warning.call_args_list]
+        assert any("wake_up plan" in message for message in messages)
+        assert any("map begin" in message for message in messages)
+        assert any("map complete" in message for message in messages)
+        summary = allocator._allocation_summary()
+        assert "tag=kv_cache count=1 total_gib=1.000 max_gib=1.000" in summary
+        assert "tag=weights count=1 total_gib=2.000 max_gib=2.000" in summary
+        assert "tag=sleep_persistent count=1 total_gib=3.000 max_gib=3.000" in summary
+
     def test_use_memory_pool_context_manager(self):
         allocator = CaMemAllocator.get_instance()
         old_tag = allocator.current_tag
