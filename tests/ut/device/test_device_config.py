@@ -4,6 +4,7 @@ import pytest
 
 from vllm_ascend import _build_info
 from vllm_ascend.device.device_config import (
+    _device_type_from_build_info,
     check_ascend_device_type,
     get_ascend_device_type,
     get_device_config,
@@ -59,6 +60,35 @@ def test_device_config_supports_legacy_soc_build_info(monkeypatch):
     monkeypatch.setattr(_build_info, "__soc_version__", "Ascend310P3", raising=False)
 
     assert get_ascend_device_type() is AscendDeviceType._310P
+
+
+def test_source_checkout_uses_explicit_soc_version(monkeypatch):
+    missing = ModuleNotFoundError(
+        "No module named 'vllm_ascend._build_info'",
+        name="vllm_ascend._build_info",
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.device.device_config.importlib.import_module",
+        MagicMock(side_effect=missing),
+    )
+    monkeypatch.setenv("SOC_VERSION", "ascend910_9391")
+
+    assert _device_type_from_build_info() is AscendDeviceType.A3
+
+
+def test_source_checkout_without_soc_version_fails_clearly(monkeypatch):
+    missing = ModuleNotFoundError(
+        "No module named 'vllm_ascend._build_info'",
+        name="vllm_ascend._build_info",
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.device.device_config.importlib.import_module",
+        MagicMock(side_effect=missing),
+    )
+    monkeypatch.delenv("SOC_VERSION", raising=False)
+
+    with pytest.raises(RuntimeError, match="SOC_VERSION explicitly"):
+        _device_type_from_build_info()
 
 
 def test_import_time_config_does_not_probe_runtime(monkeypatch):
