@@ -94,7 +94,7 @@ class AscendDSparkSpeculator(DSparkSpeculator):
                     num_tokens_padded=num_tokens_padded,
                     causal=self._group_causal,
                 )
-            return [attn_metadata]
+            return [self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)]
     else:
 
         def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
@@ -109,7 +109,24 @@ class AscendDSparkSpeculator(DSparkSpeculator):
                     step=self.num_query_per_req,
                     causal=self._group_causal,
                 )
-            return [attn_metadata]
+            return [self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)]
+
+    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
+        """Align draft query lengths with the padded full-graph shape.
+
+        Upstream clamps the draft query offsets at the real request count.
+        During full-graph replay, however, the query tensor uses the padded
+        request count selected by the graph dispatcher. Ascend FIA requires
+        the final TND cumulative query length to equal that tensor's token
+        dimension.
+        """
+        query_lens_list = [
+            (req_idx + 1) * self.num_query_per_req
+            for req_idx in range(num_reqs_padded)
+        ]
+        for metadata in attn_metadata.values():
+            metadata.actual_seq_lengths_q = query_lens_list
+        return attn_metadata
 
     def propose(
         self,
