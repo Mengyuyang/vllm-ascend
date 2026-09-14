@@ -177,6 +177,7 @@ class AdaptiveDraftKController:
         self._candidate_k = tuple(sorted(candidates))
         self._cost_model: dict[tuple[str, int, int], _CostEstimate] = {}
         self._last_auto_decision = 0
+        self._auto_tune_feedback_ready = False
         self._current_k: int | None = None
         self._low_acceptance_steps = 0
         self._high_acceptance_steps = 0
@@ -342,6 +343,15 @@ class AdaptiveDraftKController:
         self.last_scheduled_widths = widths
         self.last_accepted_lengths = accepted
         self.observation_count += 1
+        if self.auto_tune_enabled and not self._auto_tune_feedback_ready:
+            logger.warning(
+                "ASCEND_AUTO_K_FEEDBACK_READY elapsed_ms=%s batch_size=%s "
+                "observed_k=%s",
+                round(float(elapsed_ms), 3) if elapsed_ms is not None else None,
+                len(widths),
+                max(widths),
+            )
+            self._auto_tune_feedback_ready = True
         if self.auto_tune_enabled and elapsed_ms is not None:
             previous_k = self._current_k
             self._observe_cost(widths, accepted, float(elapsed_ms))
