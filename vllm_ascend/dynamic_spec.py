@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import wraps
@@ -459,6 +460,7 @@ def install_scheduler_policy() -> None:
             controller = _create_controller(vllm_config)
             self._ascend_physical_k_controller = controller
             if controller is not None and controller.auto_tune_enabled:
+                self._ascend_physical_k_profile_starts = deque()
                 logger.warning(
                     "ASCEND_AUTO_K_INIT mode=%s candidates=%s warmup_steps=%s "
                     "explore_ratio=%s update_interval=%s min_gain=%s",
@@ -480,13 +482,11 @@ def install_scheduler_policy() -> None:
         def patched_update_after_schedule(self, scheduler_output):
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None and controller.auto_tune_enabled:
-                # Keep timing metadata on the output itself. Async scheduling
-                # may have multiple batches in flight and scheduler wrappers
-                # may shallow-copy SchedulerOutput; both preserve this value.
-                setattr(
-                    scheduler_output,
-                    "_ascend_physical_k_started_ns",
-                    time.perf_counter_ns(),
+                # AsyncScheduler's batch queue is FIFO. Pair execution starts
+                # and completions in that same order instead of relying on
+                # SchedulerOutput object identity across wrappers.
+                self._ascend_physical_k_profile_starts.append(
+                    time.perf_counter_ns()
                 )
             if controller is not None:
                 scheduler_output.num_spec_tokens_to_schedule = controller.cap(
@@ -505,11 +505,8 @@ def install_scheduler_policy() -> None:
             outputs = original_update_from_output(self, scheduler_output, model_runner_output)
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None:
-                start_ns = getattr(
-                    scheduler_output,
-                    "_ascend_physical_k_started_ns",
-                    None,
-                )
+                starts = getattr(self, "_ascend_physical_k_profile_starts", None)
+                start_ns = starts.popleft() if starts else None
                 elapsed_ms = (
                     (time.perf_counter_ns() - start_ns) / 1_000_000
                     if start_ns is not None
