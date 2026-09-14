@@ -10,7 +10,6 @@ Ascend draft width.
 
 from __future__ import annotations
 
-import logging
 import math
 import time
 from collections import deque
@@ -19,7 +18,9 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 _PHYSICAL_DEFAULTS = {
     "enabled": True,
