@@ -454,7 +454,24 @@ def install_scheduler_policy() -> None:
         def patched_init(self, *args, **kwargs):
             original_init(self, *args, **kwargs)
             vllm_config = args[0] if args else kwargs.get("vllm_config")
-            self._ascend_physical_k_controller = _create_controller(vllm_config)
+            if vllm_config is None:
+                vllm_config = getattr(self, "vllm_config", None)
+            controller = _create_controller(vllm_config)
+            self._ascend_physical_k_controller = controller
+            if controller is not None and controller.auto_tune_enabled:
+                # AsyncScheduler can keep multiple batches in flight. Store a
+                # start time per SchedulerOutput instead of one shared scalar.
+                self._ascend_physical_k_profile_starts: dict[int, int] = {}
+                logger.warning(
+                    "ASCEND_AUTO_K_INIT mode=%s candidates=%s warmup_steps=%s "
+                    "explore_ratio=%s update_interval=%s min_gain=%s",
+                    controller.graph_mode,
+                    controller._candidate_k,
+                    controller.auto_tune_warmup_steps,
+                    controller.auto_tune_explore_ratio,
+                    controller.auto_tune_update_interval,
+                    controller.auto_tune_min_gain,
+                )
 
         patched_init._vllm_ascend_physical_k_patched = True  # type: ignore[attr-defined]
         Scheduler.__init__ = patched_init
@@ -466,7 +483,9 @@ def install_scheduler_policy() -> None:
         def patched_update_after_schedule(self, scheduler_output):
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None and controller.auto_tune_enabled:
-                self._ascend_physical_k_profile_start_ns = time.perf_counter_ns()
+                starts = getattr(self, "_ascend_physical_k_profile_starts", None)
+                if starts is not None:
+                    starts[id(scheduler_output)] = time.perf_counter_ns()
             if controller is not None:
                 scheduler_output.num_spec_tokens_to_schedule = controller.cap(
                     scheduler_output.num_spec_tokens_to_schedule
@@ -484,15 +503,18 @@ def install_scheduler_policy() -> None:
             outputs = original_update_from_output(self, scheduler_output, model_runner_output)
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None:
-                start_ns = getattr(self, "_ascend_physical_k_profile_start_ns", None)
+                starts = getattr(self, "_ascend_physical_k_profile_starts", None)
+                start_ns = (
+                    starts.pop(id(scheduler_output), None)
+                    if starts is not None
+                    else None
+                )
                 elapsed_ms = (
                     (time.perf_counter_ns() - start_ns) / 1_000_000
                     if start_ns is not None
                     else None
                 )
                 _update_controller(controller, scheduler_output, model_runner_output, elapsed_ms)
-                if start_ns is not None:
-                    del self._ascend_physical_k_profile_start_ns
             return outputs
 
         patched_update_from_output._vllm_ascend_physical_k_patched = True  # type: ignore[attr-defined]
