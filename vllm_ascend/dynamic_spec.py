@@ -177,6 +177,7 @@ class AdaptiveDraftKController:
         self._candidate_k = tuple(sorted(candidates))
         self._cost_model: dict[tuple[str, int, int], _CostEstimate] = {}
         self._last_auto_decision = 0
+        self._last_auto_log = -32
         self._auto_tune_feedback_ready = False
         self._current_k: int | None = None
         self._low_acceptance_steps = 0
@@ -287,6 +288,9 @@ class AdaptiveDraftKController:
             self.last_reason = "auto_cost_model_keep_k"
 
     def _log_auto_decision(self, batch_size: int, elapsed_ms: float) -> None:
+        if self.observation_count - self._last_auto_log < 32:
+            return
+        self._last_auto_log = self.observation_count
         bucket = self._batch_bucket(batch_size)
         scores = []
         for k in self._candidate_k:
