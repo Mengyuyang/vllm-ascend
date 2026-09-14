@@ -176,6 +176,7 @@ class AdaptiveDraftKController:
         self._candidate_k = tuple(sorted(candidates))
         self._cost_model: dict[tuple[str, int, int], _CostEstimate] = {}
         self._last_auto_decision = 0
+        self._feedback_logged = False
         self._current_k: int | None = None
         self._low_acceptance_steps = 0
         self._high_acceptance_steps = 0
@@ -430,6 +431,16 @@ def _update_controller(controller, scheduler_output, model_runner_output, elapse
     sampled = getattr(model_runner_output, "sampled_token_ids", None)
     req_ids = getattr(model_runner_output, "req_ids", ())
     scheduled = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
+    if controller.auto_tune_enabled and not controller._feedback_logged:
+        logger.warning(
+            "ASCEND_AUTO_K_FEEDBACK elapsed_ms=%s req_ids=%s sampled=%s "
+            "scheduled_widths=%s",
+            round(elapsed_ms, 3) if elapsed_ms is not None else None,
+            len(req_ids),
+            len(sampled) if sampled is not None else None,
+            [len(scheduled.get(req_id, ())) for req_id in req_ids],
+        )
+        controller._feedback_logged = True
     if sampled is not None and len(req_ids) == len(sampled):
         controller.observe(
             [len(scheduled.get(req_id, ())) for req_id in req_ids],
