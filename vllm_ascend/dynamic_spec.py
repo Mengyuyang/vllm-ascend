@@ -176,7 +176,6 @@ class AdaptiveDraftKController:
         self._candidate_k = tuple(sorted(candidates))
         self._cost_model: dict[tuple[str, int, int], _CostEstimate] = {}
         self._last_auto_decision = 0
-        self._feedback_logged = False
         self._current_k: int | None = None
         self._low_acceptance_steps = 0
         self._high_acceptance_steps = 0
@@ -431,16 +430,6 @@ def _update_controller(controller, scheduler_output, model_runner_output, elapse
     sampled = getattr(model_runner_output, "sampled_token_ids", None)
     req_ids = getattr(model_runner_output, "req_ids", ())
     scheduled = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
-    if controller.auto_tune_enabled and not controller._feedback_logged:
-        logger.warning(
-            "ASCEND_AUTO_K_FEEDBACK elapsed_ms=%s req_ids=%s sampled=%s "
-            "scheduled_widths=%s",
-            round(elapsed_ms, 3) if elapsed_ms is not None else None,
-            len(req_ids),
-            len(sampled) if sampled is not None else None,
-            [len(scheduled.get(req_id, ())) for req_id in req_ids],
-        )
-        controller._feedback_logged = True
     if sampled is not None and len(req_ids) == len(sampled):
         controller.observe(
             [len(scheduled.get(req_id, ())) for req_id in req_ids],
@@ -470,23 +459,15 @@ def install_scheduler_policy() -> None:
             controller = _create_controller(vllm_config)
             self._ascend_physical_k_controller = controller
             if controller is not None and controller.auto_tune_enabled:
-                # AsyncScheduler can keep multiple batches in flight. Store a
-                # start time per SchedulerOutput instead of one shared scalar.
-                self._ascend_physical_k_profile_starts: dict[int, int] = {}
                 logger.warning(
                     "ASCEND_AUTO_K_INIT mode=%s candidates=%s warmup_steps=%s "
-                    "explore_ratio=%s update_interval=%s min_gain=%s "
-                    "scheduler=%s scheduler_id=%s update_hook=%s:%s",
+                    "explore_ratio=%s update_interval=%s min_gain=%s",
                     controller.graph_mode,
                     controller._candidate_k,
                     controller.auto_tune_warmup_steps,
                     controller.auto_tune_explore_ratio,
                     controller.auto_tune_update_interval,
                     controller.auto_tune_min_gain,
-                    type(self).__qualname__,
-                    id(self),
-                    type(self).update_from_output.__code__.co_filename,
-                    type(self).update_from_output.__code__.co_firstlineno,
                 )
 
         patched_init._vllm_ascend_physical_k_patched = True  # type: ignore[attr-defined]
@@ -499,9 +480,14 @@ def install_scheduler_policy() -> None:
         def patched_update_after_schedule(self, scheduler_output):
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None and controller.auto_tune_enabled:
-                starts = getattr(self, "_ascend_physical_k_profile_starts", None)
-                if starts is not None:
-                    starts[id(scheduler_output)] = time.perf_counter_ns()
+                # Keep timing metadata on the output itself. Async scheduling
+                # may have multiple batches in flight and scheduler wrappers
+                # may shallow-copy SchedulerOutput; both preserve this value.
+                setattr(
+                    scheduler_output,
+                    "_ascend_physical_k_started_ns",
+                    time.perf_counter_ns(),
+                )
             if controller is not None:
                 scheduler_output.num_spec_tokens_to_schedule = controller.cap(
                     scheduler_output.num_spec_tokens_to_schedule
@@ -516,21 +502,13 @@ def install_scheduler_policy() -> None:
 
         @wraps(original_update_from_output)
         def patched_update_from_output(self, scheduler_output, model_runner_output):
-            if not getattr(self, "_ascend_physical_k_feedback_hook_seen", False):
-                logger.warning(
-                    "ASCEND_AUTO_K_HOOK controller=%s scheduler=%s",
-                    getattr(self, "_ascend_physical_k_controller", None) is not None,
-                    type(self).__qualname__,
-                )
-                self._ascend_physical_k_feedback_hook_seen = True
             outputs = original_update_from_output(self, scheduler_output, model_runner_output)
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None:
-                starts = getattr(self, "_ascend_physical_k_profile_starts", None)
-                start_ns = (
-                    starts.pop(id(scheduler_output), None)
-                    if starts is not None
-                    else None
+                start_ns = getattr(
+                    scheduler_output,
+                    "_ascend_physical_k_started_ns",
+                    None,
                 )
                 elapsed_ms = (
                     (time.perf_counter_ns() - start_ns) / 1_000_000

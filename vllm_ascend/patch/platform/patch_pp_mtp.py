@@ -246,16 +246,6 @@ def _patch_scheduler_update_from_output() -> None:
 
     @wraps(original_update_from_output)
     def _patched_update_from_output(self, scheduler_output, model_runner_output):
-        if not getattr(self, "_ascend_pp_mtp_feedback_hook_seen", False):
-            logger.warning(
-                "ASCEND_AUTO_K_OUTER_HOOK scheduler_id=%s controller=%s "
-                "inner=%s:%s",
-                id(self),
-                getattr(self, "_ascend_physical_k_controller", None) is not None,
-                original_update_from_output.__code__.co_filename,
-                original_update_from_output.__code__.co_firstlineno,
-            )
-            self._ascend_pp_mtp_feedback_hook_seen = True
         use_pp_ipc_runtime_patch = _use_pp_ipc_runtime_patch(
             getattr(self, "vllm_config", None),
             getattr(self, "use_pp", False),
@@ -285,19 +275,6 @@ def _patch_scheduler_update_from_output() -> None:
             scheduler_output,
             model_runner_output,
         )
-        controller = getattr(self, "_ascend_physical_k_controller", None)
-        trace_count = getattr(self, "_ascend_auto_k_outer_trace_count", 0)
-        if controller is not None and trace_count < 4:
-            logger.warning(
-                "ASCEND_AUTO_K_OUTER_STATE observation_count=%s feedback_logged=%s "
-                "pending_starts=%s current_k=%s",
-                controller.observation_count,
-                controller._feedback_logged,
-                len(getattr(self, "_ascend_physical_k_profile_starts", {})),
-                controller._current_k,
-            )
-            self._ascend_auto_k_outer_trace_count = trace_count + 1
-
         if use_pp_ipc_runtime_patch:
             for req_id in scheduler_output.num_scheduled_tokens:
                 request = self.requests.get(req_id)
