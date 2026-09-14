@@ -226,11 +226,12 @@ class AdaptiveDraftKController:
         widths: Sequence[int],
         accepted: Sequence[int],
         elapsed_ms: float,
+        physical_k: int | None = None,
     ) -> None:
         if elapsed_ms <= 0 or not self._candidate_k:
             return
         batch_size = len(widths)
-        observed_k = max(widths)
+        observed_k = int(physical_k) if physical_k is not None else max(widths)
         if observed_k not in self._candidate_k:
             return
         # Every request produces one target token, in addition to accepted
@@ -332,6 +333,7 @@ class AdaptiveDraftKController:
         scheduled_widths: Sequence[int],
         sampled_token_ids: Sequence[Sequence[int]],
         elapsed_ms: float | None = None,
+        physical_k: int | None = None,
     ) -> None:
         if len(scheduled_widths) != len(sampled_token_ids):
             return
@@ -354,12 +356,17 @@ class AdaptiveDraftKController:
                 "observed_k=%s",
                 round(float(elapsed_ms), 3) if elapsed_ms is not None else None,
                 len(widths),
-                max(widths),
+                physical_k if physical_k is not None else max(widths),
             )
             self._auto_tune_feedback_ready = True
         if self.auto_tune_enabled and elapsed_ms is not None:
             previous_k = self._current_k
-            self._observe_cost(widths, accepted, float(elapsed_ms))
+            self._observe_cost(
+                widths,
+                accepted,
+                float(elapsed_ms),
+                physical_k=physical_k,
+            )
             self._choose_auto_k(len(widths))
             if self._current_k != previous_k or self.last_reason.startswith("auto_cost_model"):
                 self._log_auto_decision(len(widths), float(elapsed_ms))
@@ -442,7 +449,13 @@ def _graph_mode(vllm_config: Any) -> str:
     return getattr(mode, "name", str(mode))
 
 
-def _update_controller(controller, scheduler_output, model_runner_output, elapsed_ms: float | None = None) -> None:
+def _update_controller(
+    controller,
+    scheduler_output,
+    model_runner_output,
+    elapsed_ms: float | None = None,
+    physical_k: int | None = None,
+) -> None:
     sampled = getattr(model_runner_output, "sampled_token_ids", None)
     req_ids = getattr(model_runner_output, "req_ids", ())
     scheduled = getattr(scheduler_output, "scheduled_spec_decode_tokens", None) or {}
@@ -451,6 +464,7 @@ def _update_controller(controller, scheduler_output, model_runner_output, elapse
             [len(scheduled.get(req_id, ())) for req_id in req_ids],
             sampled,
             elapsed_ms=elapsed_ms,
+            physical_k=physical_k,
         )
         return
     lengths = getattr(model_runner_output, "proposal_lengths", None)
@@ -496,16 +510,17 @@ def install_scheduler_policy() -> None:
         @wraps(original_update_after_schedule)
         def patched_update_after_schedule(self, scheduler_output):
             controller = getattr(self, "_ascend_physical_k_controller", None)
+            selected_k = None
+            if controller is not None:
+                selected_k = controller.cap(
+                    scheduler_output.num_spec_tokens_to_schedule
+                )
+                scheduler_output.num_spec_tokens_to_schedule = selected_k
             if controller is not None and controller.auto_tune_enabled:
                 # AsyncScheduler's batch queue is FIFO. Pair execution starts
-                # and completions in that same order instead of relying on
-                # SchedulerOutput object identity across wrappers.
+                # and physical-K labels with completions in that same order.
                 self._ascend_physical_k_profile_starts.append(
-                    time.perf_counter_ns()
-                )
-            if controller is not None:
-                scheduler_output.num_spec_tokens_to_schedule = controller.cap(
-                    scheduler_output.num_spec_tokens_to_schedule
+                    (time.perf_counter_ns(), selected_k)
                 )
             return original_update_after_schedule(self, scheduler_output)
 
@@ -521,13 +536,20 @@ def install_scheduler_policy() -> None:
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None:
                 starts = getattr(self, "_ascend_physical_k_profile_starts", None)
-                start_ns = starts.popleft() if starts else None
+                timing = starts.popleft() if starts else None
+                start_ns, physical_k = timing if timing is not None else (None, None)
                 elapsed_ms = (
                     (time.perf_counter_ns() - start_ns) / 1_000_000
                     if start_ns is not None
                     else None
                 )
-                _update_controller(controller, scheduler_output, model_runner_output, elapsed_ms)
+                _update_controller(
+                    controller,
+                    scheduler_output,
+                    model_runner_output,
+                    elapsed_ms,
+                    physical_k,
+                )
             return outputs
 
         patched_update_from_output._vllm_ascend_physical_k_patched = True  # type: ignore[attr-defined]

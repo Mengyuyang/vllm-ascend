@@ -142,6 +142,25 @@ def test_online_cost_model_explores_and_selects_best_k():
     assert controller.last_reason == "auto_cost_model_best_k"
 
 
+def test_online_cost_model_uses_physical_k_not_logical_width():
+    controller = AdaptiveDraftKController(
+        max_k=5,
+        min_k=4,
+        capture_k=(4, 5),
+        auto_tune_enabled=True,
+        auto_tune_warmup_steps=1,
+    )
+    controller.cap(5)
+    controller.observe(
+        [4] * 8,
+        [[0, 1]] * 8,
+        elapsed_ms=10.0,
+        physical_k=5,
+    )
+    assert controller._cost_key(8, 5) in controller._cost_model
+    assert controller._cost_key(8, 4) not in controller._cost_model
+
+
 def test_dynamic_spec_config_validates_compact_interface():
     from vllm_ascend.ascend_config import DynamicSpecConfig
 
