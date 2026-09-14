@@ -176,7 +176,8 @@ class AdaptiveDraftKController:
             candidates.add(self.max_k)
         self._candidate_k = tuple(sorted(candidates))
         self._cost_model: dict[tuple[str, int, int], _CostEstimate] = {}
-        self._last_auto_decision = 0
+        self._auto_k_by_bucket: dict[int, int] = {}
+        self._last_auto_decision: dict[int, int] = {}
         self._last_auto_log = -32
         self._auto_tune_feedback_ready = False
         self._current_k: int | None = None
@@ -191,10 +192,15 @@ class AdaptiveDraftKController:
     def current_k(self) -> int | None:
         return self._current_k
 
-    def cap(self, configured_k: int) -> int:
+    def cap(self, configured_k: int, batch_size: int | None = None) -> int:
         configured_k = max(min(int(configured_k), self.max_k), 0)
         if configured_k == 0:
             return 0
+        if self.auto_tune_enabled and batch_size:
+            bucket = self._batch_bucket(batch_size)
+            selected = self._auto_k_by_bucket.get(bucket, configured_k)
+            self._current_k = min(selected, configured_k)
+            return self._current_k
         if self._current_k is None:
             self._current_k = configured_k
         else:
@@ -245,48 +251,63 @@ class AdaptiveDraftKController:
     def _choose_auto_k(self, batch_size: int) -> None:
         if not self._candidate_k:
             return
+        bucket = self._batch_bucket(batch_size)
+        selected = self._auto_k_by_bucket.get(bucket, self.max_k)
+        reason = "auto_hold_interval"
         # During warmup, deliberately cover every configured candidate.  This
         # is bounded exploration and does not require extra graph capture.
         if self.observation_count <= self.auto_tune_warmup_steps:
-            selected = self._select_least_sampled(batch_size)
-            if selected is not None:
-                self._current_k = selected
-                self.last_reason = "auto_warmup_explore"
-            return
-
-        if self.observation_count - self._last_auto_decision < self.auto_tune_update_interval:
-            self.last_reason = "auto_hold_interval"
-            return
-        self._last_auto_decision = self.observation_count
-
-        if self.auto_tune_explore_ratio:
-            period = max(round(1 / self.auto_tune_explore_ratio), 1)
-            if self.observation_count % period == 0:
-                selected = self._select_least_sampled(batch_size, self._current_k)
-                if selected is not None:
-                    self._current_k = selected
-                    self.last_reason = "auto_periodic_explore"
-                    return
-
-        estimates = {
-            k: self._cost_model.get(self._cost_key(batch_size, k))
-            for k in self._candidate_k
-        }
-        usable = {k: value for k, value in estimates.items() if value is not None and value.samples > 0}
-        if not usable:
-            selected = self._select_least_sampled(batch_size)
-            if selected is not None:
-                self._current_k = selected
-                self.last_reason = "auto_new_batch_bucket_explore"
-            return
-        best_k = max(usable, key=lambda k: usable[k].ema_score)
-        current = usable.get(self._current_k)
-        best = usable[best_k]
-        if current is None or best.ema_score >= current.ema_score * (1 + self.auto_tune_min_gain):
-            self._current_k = best_k
-            self.last_reason = "auto_cost_model_best_k"
+            explored = self._select_least_sampled(batch_size)
+            if explored is not None:
+                selected = explored
+                reason = "auto_warmup_explore"
         else:
-            self.last_reason = "auto_cost_model_keep_k"
+            last_decision = self._last_auto_decision.get(bucket, 0)
+            if self.observation_count - last_decision >= self.auto_tune_update_interval:
+                self._last_auto_decision[bucket] = self.observation_count
+                period = (
+                    max(round(1 / self.auto_tune_explore_ratio), 1)
+                    if self.auto_tune_explore_ratio
+                    else 0
+                )
+                decision_count = self.observation_count // self.auto_tune_update_interval
+                if period and decision_count % period == 0:
+                    explored = self._select_least_sampled(batch_size, selected)
+                    if explored is not None:
+                        selected = explored
+                        reason = "auto_periodic_explore"
+                else:
+                    usable = {
+                        k: value
+                        for k in self._candidate_k
+                        if (
+                            value := self._cost_model.get(
+                                self._cost_key(batch_size, k)
+                            )
+                        )
+                        is not None
+                        and value.samples > 0
+                    }
+                    if not usable:
+                        explored = self._select_least_sampled(batch_size)
+                        if explored is not None:
+                            selected = explored
+                            reason = "auto_new_batch_bucket_explore"
+                    else:
+                        best_k = max(usable, key=lambda k: usable[k].ema_score)
+                        current = usable.get(selected)
+                        best = usable[best_k]
+                        if current is None or best.ema_score >= current.ema_score * (
+                            1 + self.auto_tune_min_gain
+                        ):
+                            selected = best_k
+                            reason = "auto_cost_model_best_k"
+                        else:
+                            reason = "auto_cost_model_keep_k"
+
+        self._auto_k_by_bucket[bucket] = selected
+        self._current_k = selected
+        self.last_reason = reason
 
     def _log_auto_decision(self, batch_size: int, elapsed_ms: float) -> None:
         if self.observation_count - self._last_auto_log < 32:
@@ -369,6 +390,9 @@ class AdaptiveDraftKController:
             )
             if self.hybrid_enabled and len(widths) < self.hybrid_min_batch_size:
                 self._current_k = self.max_k
+                self._auto_k_by_bucket[
+                    self._batch_bucket(len(widths))
+                ] = self.max_k
                 self.last_reason = "auto_small_batch_full_k"
                 if self._current_k != previous_k:
                     self._log_auto_decision(len(widths), float(elapsed_ms))
@@ -518,8 +542,12 @@ def install_scheduler_policy() -> None:
             controller = getattr(self, "_ascend_physical_k_controller", None)
             selected_k = None
             if controller is not None:
+                decode_batch_size = len(
+                    scheduler_output.scheduled_spec_decode_tokens
+                )
                 selected_k = controller.cap(
-                    scheduler_output.num_spec_tokens_to_schedule
+                    scheduler_output.num_spec_tokens_to_schedule,
+                    batch_size=decode_batch_size,
                 )
                 scheduler_output.num_spec_tokens_to_schedule = selected_k
             if controller is not None and controller.auto_tune_enabled:

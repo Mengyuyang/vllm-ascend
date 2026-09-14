@@ -182,6 +182,25 @@ def test_online_cost_model_keeps_full_k_for_small_batch():
     assert controller.last_reason == "auto_small_batch_full_k"
 
 
+def test_online_cost_model_applies_k_per_batch_bucket():
+    controller = AdaptiveDraftKController(
+        max_k=5,
+        min_k=4,
+        capture_k=(4, 5),
+        auto_tune_enabled=True,
+        auto_tune_warmup_steps=1,
+    )
+    controller.cap(5, batch_size=8)
+    controller.observe(
+        [5] * 8,
+        [[0, 1]] * 8,
+        elapsed_ms=10.0,
+        physical_k=5,
+    )
+    assert controller.cap(5, batch_size=8) == 4
+    assert controller.cap(5, batch_size=4) == 5
+
+
 def test_dynamic_spec_config_validates_compact_interface():
     from vllm_ascend.ascend_config import DynamicSpecConfig
 
