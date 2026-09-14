@@ -248,7 +248,10 @@ def _patch_scheduler_update_from_output() -> None:
     def _patched_update_from_output(self, scheduler_output, model_runner_output):
         if not getattr(self, "_ascend_pp_mtp_feedback_hook_seen", False):
             logger.warning(
-                "ASCEND_AUTO_K_OUTER_HOOK inner=%s:%s",
+                "ASCEND_AUTO_K_OUTER_HOOK scheduler_id=%s controller=%s "
+                "inner=%s:%s",
+                id(self),
+                getattr(self, "_ascend_physical_k_controller", None) is not None,
                 original_update_from_output.__code__.co_filename,
                 original_update_from_output.__code__.co_firstlineno,
             )

@@ -476,7 +476,7 @@ def install_scheduler_policy() -> None:
                 logger.warning(
                     "ASCEND_AUTO_K_INIT mode=%s candidates=%s warmup_steps=%s "
                     "explore_ratio=%s update_interval=%s min_gain=%s "
-                    "scheduler=%s update_hook=%s:%s",
+                    "scheduler=%s scheduler_id=%s update_hook=%s:%s",
                     controller.graph_mode,
                     controller._candidate_k,
                     controller.auto_tune_warmup_steps,
@@ -484,6 +484,7 @@ def install_scheduler_policy() -> None:
                     controller.auto_tune_update_interval,
                     controller.auto_tune_min_gain,
                     type(self).__qualname__,
+                    id(self),
                     type(self).update_from_output.__code__.co_filename,
                     type(self).update_from_output.__code__.co_firstlineno,
                 )
