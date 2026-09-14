@@ -367,6 +367,12 @@ class AdaptiveDraftKController:
                 float(elapsed_ms),
                 physical_k=physical_k,
             )
+            if self.hybrid_enabled and len(widths) < self.hybrid_min_batch_size:
+                self._current_k = self.max_k
+                self.last_reason = "auto_small_batch_full_k"
+                if self._current_k != previous_k:
+                    self._log_auto_decision(len(widths), float(elapsed_ms))
+                return
             self._choose_auto_k(len(widths))
             if self._current_k != previous_k or self.last_reason.startswith("auto_cost_model"):
                 self._log_auto_decision(len(widths), float(elapsed_ms))

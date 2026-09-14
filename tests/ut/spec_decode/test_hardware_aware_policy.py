@@ -161,6 +161,27 @@ def test_online_cost_model_uses_physical_k_not_logical_width():
     assert controller._cost_key(8, 4) not in controller._cost_model
 
 
+def test_online_cost_model_keeps_full_k_for_small_batch():
+    controller = AdaptiveDraftKController(
+        max_k=5,
+        min_k=4,
+        capture_k=(4, 5),
+        hybrid_enabled=True,
+        hybrid_min_batch_size=8,
+        auto_tune_enabled=True,
+        auto_tune_warmup_steps=1,
+    )
+    controller.cap(5)
+    controller.observe(
+        [5] * 4,
+        [[0, 1]] * 4,
+        elapsed_ms=10.0,
+        physical_k=5,
+    )
+    assert controller.current_k == 5
+    assert controller.last_reason == "auto_small_batch_full_k"
+
+
 def test_dynamic_spec_config_validates_compact_interface():
     from vllm_ascend.ascend_config import DynamicSpecConfig
 
