@@ -515,6 +515,13 @@ def install_scheduler_policy() -> None:
 
         @wraps(original_update_from_output)
         def patched_update_from_output(self, scheduler_output, model_runner_output):
+            if not getattr(self, "_ascend_physical_k_feedback_hook_seen", False):
+                logger.warning(
+                    "ASCEND_AUTO_K_HOOK controller=%s scheduler=%s",
+                    getattr(self, "_ascend_physical_k_controller", None) is not None,
+                    type(self).__qualname__,
+                )
+                self._ascend_physical_k_feedback_hook_seen = True
             outputs = original_update_from_output(self, scheduler_output, model_runner_output)
             controller = getattr(self, "_ascend_physical_k_controller", None)
             if controller is not None:
