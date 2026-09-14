@@ -475,13 +475,17 @@ def install_scheduler_policy() -> None:
                 self._ascend_physical_k_profile_starts: dict[int, int] = {}
                 logger.warning(
                     "ASCEND_AUTO_K_INIT mode=%s candidates=%s warmup_steps=%s "
-                    "explore_ratio=%s update_interval=%s min_gain=%s",
+                    "explore_ratio=%s update_interval=%s min_gain=%s "
+                    "scheduler=%s update_hook=%s:%s",
                     controller.graph_mode,
                     controller._candidate_k,
                     controller.auto_tune_warmup_steps,
                     controller.auto_tune_explore_ratio,
                     controller.auto_tune_update_interval,
                     controller.auto_tune_min_gain,
+                    type(self).__qualname__,
+                    type(self).update_from_output.__code__.co_filename,
+                    type(self).update_from_output.__code__.co_firstlineno,
                 )
 
         patched_init._vllm_ascend_physical_k_patched = True  # type: ignore[attr-defined]
