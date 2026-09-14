@@ -246,6 +246,13 @@ def _patch_scheduler_update_from_output() -> None:
 
     @wraps(original_update_from_output)
     def _patched_update_from_output(self, scheduler_output, model_runner_output):
+        if not getattr(self, "_ascend_pp_mtp_feedback_hook_seen", False):
+            logger.warning(
+                "ASCEND_AUTO_K_OUTER_HOOK inner=%s:%s",
+                original_update_from_output.__code__.co_filename,
+                original_update_from_output.__code__.co_firstlineno,
+            )
+            self._ascend_pp_mtp_feedback_hook_seen = True
         use_pp_ipc_runtime_patch = _use_pp_ipc_runtime_patch(
             getattr(self, "vllm_config", None),
             getattr(self, "use_pp", False),
