@@ -275,6 +275,19 @@ def _patch_scheduler_update_from_output() -> None:
             scheduler_output,
             model_runner_output,
         )
+        controller = getattr(self, "_ascend_physical_k_controller", None)
+        trace_count = getattr(self, "_ascend_auto_k_trace_count", 0)
+        if controller is not None and trace_count < 4:
+            logger.warning(
+                "ASCEND_AUTO_K_STATE observations=%s current_k=%s reason=%s "
+                "cost_entries=%s pending_starts=%s",
+                controller.observation_count,
+                controller.current_k,
+                controller.last_reason,
+                len(controller._cost_model),
+                len(getattr(self, "_ascend_physical_k_profile_starts", ())),
+            )
+            self._ascend_auto_k_trace_count = trace_count + 1
         if use_pp_ipc_runtime_patch:
             for req_id in scheduler_output.num_scheduled_tokens:
                 request = self.requests.get(req_id)
