@@ -18,9 +18,8 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
-from vllm.logger import init_logger
+from vllm.logger import logger
 
-logger = init_logger(__name__)
 
 _PHYSICAL_DEFAULTS = {
     "enabled": True,
@@ -254,6 +253,7 @@ class AdaptiveDraftKController:
             return
 
         if self.observation_count - self._last_auto_decision < self.auto_tune_update_interval:
+            self.last_reason = "auto_hold_interval"
             return
         self._last_auto_decision = self.observation_count
 
